@@ -1,0 +1,13 @@
+# -------------------------------------------------------------------------
+# MAXM Scan Logic - Fixed Mapping by Physical Port
+# -------------------------------------------------------------------------
+# Vendor: 0x0581 (Maxxo/Holtek) | Product: 0x011a
+# add to /etc/udev/rules.d/ path
+
+SUBSYSTEM=="input", ATTRS{idVendor}=="0581", ATTRS{idProduct}=="011a", ENV{LIBINPUT_IGNORE_DEVICE}="1"
+
+# SCANNER TOP (Bus 4, Port 1)
+SUBSYSTEM=="hidraw", KERNELS=="4-1:1.0", SYMLINK+="scanner_top", MODE="0666"
+
+# SCANNER BOTTOM (Bus 2, Port 1)
+SUBSYSTEM=="hidraw", KERNELS=="2-1:1.0", SYMLINK+="scanner_bottom", MODE="0666"

@@ -4,9 +4,7 @@ import (
 	"bdwh_core_scanner/api"
 	"bdwh_core_scanner/logger"
 	"bdwh_core_scanner/models"
-	"bytes"
 	"context"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -43,28 +41,20 @@ func NewQRWorker(manager *ScannerManager) *QRWorker {
 	}
 }
 
+// ListenForScans reads every scanner port. A port's ID doesn't depend on what is plugged in, so a scan
+// is sent with the right ID from the first one on, even before the manager has registered the device.
 func (w *QRWorker) ListenForScans() {
-	logger.Log.Info("Starting QRWorker with FIXED paths")
-	fixedPaths := []string{"/dev/scanner_top", "/dev/scanner_bottom"}
+	logger.Log.Info("Starting QRWorker on the scanner ports")
 
-	for _, path := range fixedPaths {
-		logger.Log.Info("Starting listener for fixed scanner", zap.String("path", path))
+	for _, port := range ScannerPorts {
+		id := PortID(port.Link)
+		logger.Log.Info("Starting listener for scanner port", zap.String("path", port.Link), zap.String("alias", port.Alias), zap.String("id", id.String()))
 
 		ctx, cancel := context.WithCancel(context.Background())
-		realPath, err := filepath.EvalSymlinks(path)
-		var scannerID uuid.UUID
-
-		if err == nil {
-			scannerID = w.manager.FindScannerIDByPath(realPath)
-		}
-		if scannerID == uuid.Nil {
-			logger.Log.Warn("Could not determine ID for path (manager has no record yet)", zap.String("path", path))
-			scannerID = generateIDFromPath(path)
-		}
-		w.activeScanners.Store(scannerID, cancel)
+		w.activeScanners.Store(id, cancel)
 
 		w.wg.Add(1)
-		go w.listenDevice(ctx, path, scannerID)
+		go w.listenDevice(ctx, port.Link, id)
 	}
 
 	<-w.quitChan
@@ -77,7 +67,7 @@ func (w *QRWorker) ListenForScans() {
 	w.wg.Wait()
 }
 
-func (w *QRWorker) listenDevice(ctx context.Context, path string, initID uuid.UUID) {
+func (w *QRWorker) listenDevice(ctx context.Context, path string, scannerID uuid.UUID) {
 	defer w.wg.Done()
 
 	for {
@@ -96,24 +86,7 @@ func (w *QRWorker) listenDevice(ctx context.Context, path string, initID uuid.UU
 				}
 			}
 
-			logger.Log.Info("HID device connected", zap.String("path", path))
-			scannerID := initID
-			realPath, _ := filepath.EvalSymlinks(path)
-
-			for i := 0; i < 50; i++ {
-				foundID := w.manager.FindScannerIDByPath(realPath)
-				if foundID != uuid.Nil {
-					scannerID = foundID
-					break
-				}
-				time.Sleep(100 * time.Millisecond)
-			}
-
-			if scannerID == uuid.Nil {
-				logger.Log.Error("Manager still doesn't know this device! Scans might be rejected.", zap.String("path", path), zap.String("real_path", realPath))
-			} else {
-				logger.Log.Info("Scanner identified successfully", zap.String("path", path), zap.String("id", scannerID.String()))
-			}
+			logger.Log.Info("HID device connected", zap.String("path", path), zap.String("id", scannerID.String()))
 			w.readLoop(ctx, dev, path, scannerID)
 
 			err = dev.Close()
@@ -128,8 +101,13 @@ func (w *QRWorker) listenDevice(ctx context.Context, path string, initID uuid.UU
 
 func (w *QRWorker) readLoop(ctx context.Context, dev *hid.Device, path string, scannerID uuid.UUID) {
 	buf := make([]byte, 16)
-	var line bytes.Buffer
-	var prevKey byte
+	var dec scanDecoder
+
+	dropPartial := func(partial string) {
+		if partial != "" {
+			logger.Log.Warn("Dropped an unfinished scan (no Enter in time)", zap.String("path", path), zap.String("partial", partial))
+		}
+	}
 
 	for {
 		select {
@@ -145,55 +123,94 @@ func (w *QRWorker) readLoop(ctx context.Context, dev *hid.Device, path string, s
 				}
 
 				if errMsg == "timeout" || errMsg == "HID API error: timeout" {
+					dropPartial(dec.expire(time.Now()))
 					continue
 				}
 
 				logger.Log.Warn("HID read error (device disconnected?)", zap.String("path", path), zap.Error(err))
 				return
 			}
-			if n == 0 {
-				continue
-			}
 
-			if n < 3 {
-				continue
-			}
-
-			mod := buf[0]
-			key := buf[2]
-			shift := mod&0x02 != 0
-
-			if key == 0 || (key == prevKey && key != 0) {
-				if key == 0 {
-					prevKey = key
-					continue
+			texts, partial := dec.feed(buf[:n], time.Now())
+			dropPartial(partial)
+			for _, text := range texts {
+				select {
+				case w.scanChan <- ScanMessage{ScannerID: scannerID, Text: text}:
+					logger.Log.Info("Scanned QR", zap.String("path", path), zap.String("code", text))
+				case <-ctx.Done():
+					return
 				}
-				prevKey = key
-				continue
-			}
-			prevKey = key
-
-			char := decodeHIDKey(key, shift)
-			if char == "" {
-				continue
-			}
-
-			if char == "\n" {
-				text := line.String()
-				line.Reset()
-				if text != "" {
-					select {
-					case w.scanChan <- ScanMessage{ScannerID: scannerID, Text: text}:
-						logger.Log.Info("Scanned QR", zap.String("path", path), zap.String("code", text))
-					case <-ctx.Done():
-						return
-					}
-				}
-			} else {
-				line.WriteString(char)
 			}
 		}
 	}
+}
+
+// A scan is typed by the scanner within milliseconds; a line still without its Enter after this pause
+// is a read that broke off, and must not be glued to the front of the next scan
+const scanGap = 500 * time.Millisecond
+
+// scanDecoder turns the scanner's keyboard reports into scanned lines. A report is
+// [modifiers, reserved, key1..key6] and lists every key held down, so a character is a key that wasn't
+// down in the previous report: several new keys in one report are all typed, a key held across reports
+// only once, and the same character twice needs a release in between, as on a keyboard.
+type scanDecoder struct {
+	prev [6]byte
+	line strings.Builder
+	last time.Time
+}
+
+// feed decodes one report: the lines finished by Enter, and an unfinished line it dropped because the
+// pause before this report was too long
+func (d *scanDecoder) feed(report []byte, now time.Time) (texts []string, dropped string) {
+	if len(report) < 3 {
+		return nil, ""
+	}
+	dropped = d.expire(now)
+
+	shift := report[0]&0x22 != 0 // left or right shift
+	var keys [6]byte
+	copy(keys[:], report[2:min(len(report), 8)])
+
+	for _, key := range keys {
+		// 1 is the keyboard's "too many keys" error, not a key
+		if key <= 1 || d.wasDown(key) {
+			continue
+		}
+		char := decodeHIDKey(key, shift)
+		if char == "" {
+			continue
+		}
+		d.last = now
+		if char == "\n" {
+			if d.line.Len() > 0 {
+				texts = append(texts, d.line.String())
+				d.line.Reset()
+			}
+			continue
+		}
+		d.line.WriteString(char)
+	}
+	d.prev = keys
+	return texts, dropped
+}
+
+// expire drops an unfinished line once the scanner has been quiet too long, and returns it
+func (d *scanDecoder) expire(now time.Time) string {
+	if d.line.Len() == 0 || now.Sub(d.last) <= scanGap {
+		return ""
+	}
+	partial := d.line.String()
+	d.line.Reset()
+	return partial
+}
+
+func (d *scanDecoder) wasDown(key byte) bool {
+	for _, k := range d.prev {
+		if k == key {
+			return true
+		}
+	}
+	return false
 }
 
 func decodeHIDKey(code byte, shift bool) string {
@@ -253,8 +270,4 @@ func (w *QRWorker) GetScanners() []models.ScannerInfo {
 func (w *QRWorker) Stop() {
 	close(w.quitChan)
 	close(w.scanChan)
-}
-
-func generateIDFromPath(path string) uuid.UUID {
-	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(path))
 }
